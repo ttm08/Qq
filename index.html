@@ -1,0 +1,389 @@
+import React, { useState, useEffect } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getFirestore, collection, query, onSnapshot, doc, addDoc, updateDoc, deleteDoc } from 'firebase/firestore';
+import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+
+// --- Firebase Configuration and Initialization ---
+// IMPORTANT: These variables are provided by the canvas environment.
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+// Initialize Firebase App
+const app = initializeApp(firebaseConfig);
+const db = getFirestore(app);
+const auth = getAuth(app);
+
+// --- Component Start ---
+const App = () => {
+  // --- State Hooks ---
+  const [appointments, setAppointments] = useState([]);
+  const [selectedDate, setSelectedDate] = useState(new Date().toISOString().slice(0, 10));
+  const [showPopup, setShowPopup] = useState(false);
+  const [popupData, setPopupData] = useState(null); // Data for the booking/edit popup
+  const [userId, setUserId] = useState(null);
+  const [loading, setLoading] = useState(true);
+
+  // --- Constants ---
+  const APPOINTMENT_TIMES = [
+    '08:50', '10:00', '11:10', '13:00', '14:00', '15:30', '16:30', '17:30'
+  ];
+  const MAX_SLOTS = 6;
+  const PUBLIC_HOLIDAYS = [
+    '2025-01-01', '2025-04-06', '2025-04-13', '2025-04-14', '2025-04-15',
+    '2025-05-01', '2025-05-13', '2025-06-03', '2025-07-28', '2025-08-12',
+    '2025-10-23', '2025-12-05', '2025-12-10', '2025-12-31'
+  ]; // Example Thai Public Holidays for 2025
+
+  // --- Firebase Authentication & Data Listener ---
+  useEffect(() => {
+    // Authenticate the user
+    const authenticate = async () => {
+      try {
+        if (initialAuthToken) {
+          await signInWithCustomToken(auth, initialAuthToken);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (error) {
+        console.error('Firebase auth error:', error);
+      }
+    };
+    authenticate();
+
+    // Listen for auth state changes
+    const unsubscribeAuth = onAuthStateChanged(auth, (user) => {
+      if (user) {
+        setUserId(user.uid);
+      } else {
+        // Fallback for non-authenticated state if needed
+        setUserId(crypto.randomUUID());
+      }
+      setLoading(false);
+    });
+
+    return () => unsubscribeAuth();
+  }, [auth]);
+
+  useEffect(() => {
+    if (!db || !userId) return;
+
+    // Listen to real-time updates from Firestore
+    const appointmentsCollectionRef = collection(db, `artifacts/${appId}/public/data/appointments`);
+    const q = query(appointmentsCollectionRef);
+
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const appointmentsData = snapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data()
+      }));
+      setAppointments(appointmentsData);
+    }, (error) => {
+      console.error("Error fetching appointments:", error);
+    });
+
+    return () => unsubscribe();
+  }, [db, userId]);
+
+  // --- Helper Functions ---
+  const getThaiDayName = (dateStr) => {
+    const date = new Date(dateStr);
+    const day = date.getDay();
+    const thaiDays = ['อาทิตย์', 'จันทร์', 'อังคาร', 'พุธ', 'พฤหัสบดี', 'ศุกร์', 'เสาร์'];
+    return thaiDays[day];
+  };
+
+  const isWorkingDay = (dateStr) => {
+    const day = new Date(dateStr).getDay();
+    const isWeekend = day === 0 || day === 6; // 0 = Sunday, 6 = Saturday
+    const isHoliday = PUBLIC_HOLIDAYS.includes(dateStr);
+    return !isWeekend && !isHoliday;
+  };
+
+  const getAvailableSlots = (date) => {
+    const slots = APPOINTMENT_TIMES.map(time => {
+      const bookedCount = appointments.filter(
+        a => a.date === date && a.time === time
+      ).length;
+      return {
+        time,
+        available: MAX_SLOTS - bookedCount,
+        isFull: bookedCount >= MAX_SLOTS
+      };
+    });
+    return slots;
+  };
+
+  // --- UI Handlers ---
+  const handleShowPopup = (time, date, appointmentId = null) => {
+    let data = { date, time, appointmentId, isEdit: false };
+    if (appointmentId) {
+      const appointment = appointments.find(a => a.id === appointmentId);
+      if (appointment) {
+        data = { ...appointment, isEdit: true };
+      }
+    }
+    setPopupData(data);
+    setShowPopup(true);
+  };
+
+  const handleClosePopup = () => {
+    setShowPopup(false);
+    setPopupData(null);
+  };
+
+  const handleFormSubmit = async (e) => {
+    e.preventDefault();
+    const form = e.target;
+    const name = form.name.value;
+    const tel = form.tel.value;
+    const { date, time, isEdit, id } = popupData;
+
+    if (!name) {
+      alert('กรุณากรอกชื่อผู้ป่วย');
+      return;
+    }
+
+    try {
+      if (isEdit) {
+        await updateDoc(doc(db, `artifacts/${appId}/public/data/appointments`, id), {
+          name,
+          tel,
+          date,
+          time
+        });
+      } else {
+        await addDoc(collection(db, `artifacts/${appId}/public/data/appointments`), {
+          name,
+          date,
+          time,
+          tel: tel || null,
+          createdAt: new Date()
+        });
+      }
+      handleClosePopup();
+    } catch (e) {
+      console.error("Error writing document: ", e);
+    }
+  };
+
+  const handleDelete = async (id) => {
+    if (window.confirm('คุณต้องการลบข้อมูลการนัดหมายนี้ใช่หรือไม่?')) {
+      try {
+        await deleteDoc(doc(db, `artifacts/${appId}/public/data/appointments`, id));
+      } catch (e) {
+        console.error("Error removing document: ", e);
+      }
+    }
+  };
+  
+  // Sort appointments by date and time
+  const sortedAppointments = [...appointments].sort((a, b) => {
+    const dateA = new Date(a.date);
+    const dateB = new Date(b.date);
+    if (dateA.getTime() !== dateB.getTime()) {
+      return dateA.getTime() - dateB.getTime();
+    }
+    return a.time.localeCompare(b.time);
+  });
+
+  // Generate a list of working days for the gallery
+  const workingDays = [];
+  let currentDate = new Date(selectedDate);
+  while (workingDays.length < 5) { // Show 5 working days
+    if (isWorkingDay(currentDate.toISOString().slice(0, 10))) {
+      workingDays.push(new Date(currentDate));
+    }
+    currentDate.setDate(currentDate.getDate() + 1);
+  }
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center min-h-screen bg-gray-100">
+        <div className="text-xl font-bold text-gray-700">กำลังโหลด...</div>
+      </div>
+    );
+  }
+
+  // --- JSX Rendering ---
+  return (
+    <div className="min-h-screen bg-gray-100 p-4 font-sans text-gray-800 antialiased">
+      {/* Header and User ID Display */}
+      <div className="max-w-4xl mx-auto bg-white rounded-xl shadow-lg p-6 md:p-8 space-y-6">
+        <h1 className="text-3xl md:text-4xl font-extrabold text-center text-teal-600 mb-2">แผนกแพทย์แผนไทย</h1>
+        <p className="text-center text-sm text-gray-500">
+          รหัสผู้ใช้งาน: <span className="font-mono text-xs break-all">{userId}</span>
+        </p>
+        
+        {/* Date Selection and Gallery */}
+        <div className="flex flex-col md:flex-row items-center justify-center space-y-4 md:space-y-0 md:space-x-4 mb-8">
+          <label htmlFor="date-select" className="text-gray-700 font-semibold text-lg">
+            เลือกวันที่เริ่มต้น:
+          </label>
+          <input
+            type="date"
+            id="date-select"
+            value={selectedDate}
+            onChange={(e) => setSelectedDate(e.target.value)}
+            className="w-full md:w-auto p-2 border border-gray-300 rounded-lg shadow-sm focus:outline-none focus:ring-2 focus:ring-teal-500 transition-colors"
+          />
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-6">
+          {workingDays.map(dateObj => {
+            const dateStr = dateObj.toISOString().slice(0, 10);
+            const slots = getAvailableSlots(dateStr);
+            return (
+              <div key={dateStr} className="bg-gray-50 p-4 rounded-xl shadow-md border border-gray-200">
+                <h3 className="text-xl font-bold text-center mb-4 text-gray-700">
+                  {getThaiDayName(dateStr)}
+                  <br />
+                  <span className="text-lg font-normal">{new Date(dateStr).toLocaleDateString('th-TH', { day: 'numeric', month: 'short' })}</span>
+                </h3>
+                <div className="space-y-2">
+                  {slots.map(slot => (
+                    <button
+                      key={slot.time}
+                      onClick={() => !slot.isFull && handleShowPopup(slot.time, dateStr)}
+                      className={`w-full py-2 px-4 rounded-lg font-medium transition-colors duration-200 ${
+                        slot.isFull
+                          ? 'bg-red-200 text-red-700 cursor-not-allowed'
+                          : 'bg-green-100 text-green-700 hover:bg-green-200 focus:outline-none focus:ring-2 focus:ring-green-500'
+                      }`}
+                      disabled={slot.isFull}
+                    >
+                      {slot.time}
+                      <span className="ml-2 font-normal text-sm">
+                        ({slot.isFull ? 'เต็ม' : `ว่าง ${slot.available} คิว`})
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+      
+      {/* Separator */}
+      <div className="w-full h-px bg-gray-300 my-10 max-w-4xl mx-auto"></div>
+
+      {/* Appointment Table */}
+      <div className="max-w-4xl mx-auto bg-white rounded-xl shadow-lg p-6 md:p-8 mt-6">
+        <h2 className="text-2xl md:text-3xl font-extrabold text-center text-teal-600 mb-6">
+          ตารางนัดหมาย
+        </h2>
+        {sortedAppointments.length === 0 ? (
+          <p className="text-center text-gray-500 italic">
+            ยังไม่มีข้อมูลการนัดหมาย
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="min-w-full table-auto border-collapse">
+              <thead>
+                <tr className="bg-gray-100 text-left text-gray-600 text-sm md:text-base">
+                  <th className="px-4 py-3 font-semibold">วันที่</th>
+                  <th className="px-4 py-3 font-semibold">เวลา</th>
+                  <th className="px-4 py-3 font-semibold">ชื่อผู้ป่วย</th>
+                  <th className="px-4 py-3 font-semibold">เบอร์โทร</th>
+                  <th className="px-4 py-3 font-semibold text-center">จัดการ</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sortedAppointments.map((app, index) => (
+                  <tr key={app.id} className={`${index % 2 === 0 ? 'bg-white' : 'bg-gray-50'} border-b border-gray-200`}>
+                    <td className="px-4 py-3 text-sm">{new Date(app.date).toLocaleDateString('th-TH', { dateStyle: 'medium' })}</td>
+                    <td className="px-4 py-3 text-sm">{app.time}</td>
+                    <td className="px-4 py-3 text-sm">{app.name}</td>
+                    <td className="px-4 py-3 text-sm">{app.tel || '-'}</td>
+                    <td className="px-4 py-3 text-center">
+                      <button
+                        onClick={() => handleShowPopup(app.time, app.date, app.id)}
+                        className="text-blue-500 hover:text-blue-700 text-sm font-semibold transition-colors mr-2"
+                      >
+                        แก้ไข
+                      </button>
+                      <button
+                        onClick={() => handleDelete(app.id)}
+                        className="text-red-500 hover:text-red-700 text-sm font-semibold transition-colors"
+                      >
+                        ลบ
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Popup Modal */}
+      {showPopup && (
+        <div className="fixed inset-0 flex items-center justify-center bg-gray-900 bg-opacity-75 z-50 p-4">
+          <div className="bg-white rounded-lg shadow-xl p-6 md:p-8 w-full max-w-md transform transition-all scale-100">
+            <div className="flex justify-between items-center mb-6">
+              <h3 className="text-xl md:text-2xl font-bold text-gray-800">
+                {popupData?.isEdit ? 'แก้ไขข้อมูลนัดหมาย' : 'จองคิว'}
+              </h3>
+              <button
+                onClick={handleClosePopup}
+                className="text-gray-400 hover:text-gray-600 transition-colors"
+              >
+                <svg xmlns="http://www.w3.org/2000/svg" className="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
+            <form onSubmit={handleFormSubmit} className="space-y-4">
+              <div>
+                <label className="block text-gray-700 font-semibold mb-1">เวลาที่นัด:</label>
+                <input
+                  type="text"
+                  value={`${new Date(popupData?.date).toLocaleDateString('th-TH')} เวลา ${popupData?.time}`}
+                  className="w-full p-3 bg-gray-50 border border-gray-200 rounded-lg text-gray-600 cursor-not-allowed"
+                  readOnly
+                />
+              </div>
+              <div>
+                <label htmlFor="name" className="block text-gray-700 font-semibold mb-1">
+                  ชื่อผู้ป่วย: <span className="text-red-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  id="name"
+                  name="name"
+                  defaultValue={popupData?.name || ''}
+                  placeholder="กรุณากรอกชื่อ"
+                  className="w-full p-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500"
+                  required
+                />
+              </div>
+              <div>
+                <label htmlFor="tel" className="block text-gray-700 font-semibold mb-1">
+                  เบอร์โทรศัพท์ (ถ้ามี):
+                </label>
+                <input
+                  type="tel"
+                  id="tel"
+                  name="tel"
+                  defaultValue={popupData?.tel || ''}
+                  placeholder="08xxxxxxxx"
+                  className="w-full p-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500"
+                />
+              </div>
+              <button
+                type="submit"
+                className="w-full py-3 px-4 bg-teal-600 text-white font-bold rounded-lg hover:bg-teal-700 focus:outline-none focus:ring-2 focus:ring-teal-500 transition-colors"
+              >
+                {popupData?.isEdit ? 'บันทึกการแก้ไข' : 'ยืนยันการจอง'}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default App;
